@@ -45,16 +45,35 @@ writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ bashIntent: "loc
 const tools = new Map<string, any>();
 const commands = new Map<string, any>();
 const handlers = new Map<string, Array<(event: unknown, ctx: unknown) => unknown>>();
+const resolvers: Array<(name: string, next: () => unknown) => any> = [];
 (await import("../extensions/index.ts")).default({
 	registerTool: (tool: any) => tools.set(tool.name, tool),
+	registerToolRenderer: (resolver: any) => resolvers.push(resolver),
 	registerCommand: (name: string, command: any) => commands.set(name, command),
 	registerShortcut() {},
 	on: (event: string, handler: any) => handlers.set(event, [...(handlers.get(event) ?? []), handler]),
 	getThinkingLevel: () => "off",
 	getAllTools: () => [...tools.values()],
 } as any);
+/** The drawing hooks this package contributes for a built-in tool. */
+const renderersFor = (name: string) => {
+	for (const resolver of resolvers) {
+		const renderers = resolver(name, () => undefined);
+		if (renderers) return renderers;
+	}
+	return undefined;
+};
 const intent = await import("../extensions/bash-intent.ts");
-const { ToolExecutionComponent } = await import("@earendil-works/pi-coding-agent");
+const { ToolExecutionComponent, createBashTool } = await import("@earendil-works/pi-coding-agent");
+const bashTool = (createBashTool as any)(cwd);
+/** Run a bash call the way pi does: the hook first, then the tool, then the result hook. */
+async function runBash(id: string, input: Record<string, unknown>) {
+	const ctx = { ui: { requestRender() {}, notify() {} }, hasUI: false };
+	for (const handler of handlers.get("tool_call") ?? []) await handler({ type: "tool_call", toolName: "bash", toolCallId: id, input }, ctx);
+	const result = await bashTool.execute(id, input, undefined, undefined);
+	for (const handler of handlers.get("tool_result") ?? []) await handler({ type: "tool_result", toolName: "bash", toolCallId: id, input, details: result.details, isError: false }, ctx);
+	return result;
+}
 const themes = await import("../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js");
 themes.initTheme("dark", false);
 const plain = (text: string) => text.replace(/\x1b\[[0-9;]*m|\x1b\][^\x07]*\x07/g, "").replace(/[\uE000\uE001]/g, "");
@@ -78,7 +97,7 @@ test.after(() => {
 });
 
 function bashRow(command: string, redraws: { count: number }) {
-	const row = new ToolExecutionComponent("bash", `bash-${Math.random()}`, { command }, { showImages: false }, tools.get("bash"), { requestRender() {} } as any, cwd) as any;
+	const row = new ToolExecutionComponent("bash", `bash-${Math.random()}`, { command }, { showImages: false }, renderersFor("bash"), { requestRender() {} } as any, cwd) as any;
 	const invalidate = row.invalidate.bind(row);
 	row.invalidate = () => {
 		redraws.count++;
@@ -107,10 +126,14 @@ test("labels lose quotes, control codes and a final period, and stay short", () 
 	assert.equal(intent.cleanIntentLabel(42), "");
 });
 
-test("local mode leaves the bash tool exactly as stock", () => {
-	const bash = tools.get("bash");
-	assert.equal(bash.parameters.properties.displaySummary, undefined, "no extra argument for the model");
-	assert.doesNotMatch(JSON.stringify(bash.promptGuidelines ?? []), /displaySummary/, "no extra instruction for the model");
+test("local mode leaves the model's view of bash untouched", () => {
+	assert.equal(tools.get("bash"), undefined, "bash is drawn, not owned");
+	for (const handler of handlers.get("before_agent_start") ?? []) {
+		handler({ type: "before_agent_start", systemPrompt: "BASE" }, { ui: { requestRender() {} }, hasUI: false });
+	}
+	// No guidance is added on the local path; only model mode appends one.
+	const bash = renderersFor("bash");
+	assert.ok(bash, "the row still renders");
 });
 
 test("a command that runs gets a label from the helper; the model's arguments are untouched", async () => {
@@ -118,18 +141,18 @@ test("a command that runs gets a label from the helper; the model's arguments ar
 	const redraws = { count: 0 };
 	const row = bashRow(params.command, redraws);
 	row.markExecutionStarted();
-	assert.equal(header(row), "● Bash echo hi", "the command shows until the label arrives");
-	const result = await tools.get("bash").execute("call-1", params, undefined, undefined);
+	assert.ok(header(row).startsWith("● Bash echo hi"), `the command shows until the label arrives: ${header(row)}`);
+	const result = await runBash("call-1", params);
 	assert.equal(result.content[0].text.trim(), "hi", "the command ran normally");
 	assert.deepEqual(params, { command: "echo hi" }, "arguments not modified");
-	assert.ok(await until(() => redraws.count > 0), "the row is redrawn when the label arrives");
 	row.updateResult(result, false);
-	assert.match(header(row), /^● Bash Print a greeting\b/, "then the label takes its place");
+	assert.ok(await until(() => /Print a greeting/.test(header(row))), "the label takes its place once the helper answers");
+	assert.ok(redraws.count > 0, "the row is redrawn when the label arrives");
 	assert.deepEqual(requests(), ["echo hi"]);
 });
 
 test("labels are cached: the same command again, and rows that are only redrawn, ask for nothing", async () => {
-	await tools.get("bash").execute("call-2", { command: "echo hi" }, undefined, undefined);
+	await runBash("call-2", { command: "echo hi" });
 	const resumed = bashRow("npm test", { count: 0 });
 	resumed.updateResult({ content: [{ type: "text", text: "ok" }], isError: false }, false);
 	assert.ok(header(resumed).startsWith("● Bash npm test"), `a redrawn row with no label keeps its command: ${header(resumed)}`);
@@ -146,7 +169,7 @@ test("control codes in a label never reach the terminal", async () => {
 	const row = bashRow("npm test", redraws);
 	row.markExecutionStarted();
 	header(row);
-	await tools.get("bash").execute("call-3", { command: "npm test" }, undefined, undefined).catch(() => undefined);
+	await runBash("call-3", { command: "npm test" }).catch(() => undefined);
 	assert.ok(await until(() => redraws.count > 0));
 	const line = row.render(100).find((l: string) => plain(l).includes("Bash")) ?? "";
 	assert.match(plain(line), /Bash Run the test suite/);

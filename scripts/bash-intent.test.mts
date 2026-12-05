@@ -19,15 +19,26 @@ process.chdir(cwd);
 writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ bashIntent: true }));
 
 const tools = new Map<string, any>();
+const resolvers: Array<(name: string, next: () => unknown) => any> = [];
+const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
 const fakePi = {
 	registerTool: (tool: any) => tools.set(tool.name, tool),
+	registerToolRenderer: (resolver: any) => resolvers.push(resolver),
 	registerCommand() {},
 	registerShortcut() {},
-	on() {},
+	on: (event: string, handler: any) => handlers.set(event, [...(handlers.get(event) ?? []), handler]),
 	getThinkingLevel: () => "off",
 	getAllTools: () => [...tools.values()],
 };
 (await import("../extensions/index.ts")).default(fakePi as any);
+/** The drawing hooks this package contributes for a built-in tool. */
+const renderersFor = (name: string) => {
+	for (const resolver of resolvers) {
+		const renderers = resolver(name, () => undefined);
+		if (renderers) return renderers;
+	}
+	return undefined;
+};
 const { ToolExecutionComponent } = await import("@earendil-works/pi-coding-agent");
 const { Container } = await import("@earendil-works/pi-tui");
 const themes = await import("../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js");
@@ -43,16 +54,29 @@ test.after(() => {
 	rmSync(cwd, { recursive: true, force: true });
 });
 
-test("bash accepts optional user-facing intent without changing command execution", async () => {
-	const bash = tools.get("bash");
-	assert.ok(bash.parameters.properties.displaySummary, "bash exposes displaySummary");
-	assert.ok(!bash.parameters.required?.includes("displaySummary"), "displaySummary remains optional");
-	assert.match((bash.promptGuidelines ?? []).join("\n"), /displaySummary/);
+test("bash intent reaches the model through the system prompt, not a tool schema", async () => {
+	assert.equal(tools.get("bash"), undefined, "bash is drawn, not owned");
 
-	const params = { command: "printf intent-safe", displaySummary: "Check shell output" };
-	const result = await bash.execute("bash-intent", params, undefined, undefined);
-	assert.equal(result.content[0].text, "intent-safe");
-	assert.equal(params.displaySummary, "Check shell output", "execution does not mutate model arguments");
+	let prompt = "BASE PROMPT";
+	for (const handler of handlers.get("before_agent_start") ?? []) {
+		const result = await handler({ type: "before_agent_start", systemPrompt: prompt }, { ui, hasUI: false });
+		if (result?.systemPrompt) prompt = result.systemPrompt;
+	}
+	assert.match(prompt, /displaySummary/, "the guidance is appended to the system prompt");
+	assert.ok(prompt.startsWith("BASE PROMPT"), "the existing prompt is preserved");
+
+	// The model's argument still reaches the row, even though the schema no longer declares it.
+	const row = new ToolExecutionComponent(
+		"bash",
+		"bash-intent-safe",
+		{ command: "printf intent-safe", displaySummary: "Check shell output" },
+		{ showImages: false },
+		renderersFor("bash"),
+		ui,
+		cwd,
+	) as any;
+	row.setArgsComplete();
+	assert.match(row.render(100).map(plain).join("\n"), /Check shell output/);
 });
 
 
@@ -62,7 +86,7 @@ test("a labelled bash row shows the label in place of the command; expanding sho
 		"bash-intent-row",
 		{ command: "npm test", displaySummary: "Check the test suite" },
 		{ showImages: false },
-		tools.get("bash"),
+		renderersFor("bash"),
 		ui,
 		cwd,
 	) as any;
@@ -89,7 +113,7 @@ test("bash rows preserve visible words while removing terminal controls and norm
 			displaySummary: "Run\n\ttests \x1b]8;;https://example.test\x1b\\first\x1b]8;;\x1b\\ \x9b31mred \x1b(Bcharset \x00 value",
 		},
 		{ showImages: false },
-		tools.get("bash"),
+		renderersFor("bash"),
 		ui,
 		cwd,
 	) as any;
@@ -100,7 +124,7 @@ test("bash rows preserve visible words while removing terminal controls and norm
 });
 
 
-test("by default bash gains displaySummary and guidance; an explicit off keeps the stock schema", () => {
+test("bash intent guidance follows the setting; the bash schema is untouched either way", () => {
 	const runWith = (settings: object) => {
 		const agentDir = mkdtempSync(join(tmpdir(), "bash-intent-default-"));
 		writeFileSync(join(agentDir, "settings.json"), JSON.stringify(settings));
@@ -113,10 +137,23 @@ test("by default bash gains displaySummary and guidance; an explicit off keeps t
 import "./scripts/ts-resolve-loader.mjs";
 register("./scripts/ts-resolve-loader.mjs", import.meta.url);
 const tools = new Map();
-const pi = { registerTool: (tool) => tools.set(tool.name, tool), registerCommand() {}, registerShortcut() {}, on() {}, getThinkingLevel: () => "off", getAllTools: () => [...tools.values()] };
+const handlers = new Map();
+const pi = {
+	registerTool: (tool) => tools.set(tool.name, tool),
+	registerToolRenderer() {},
+	registerCommand() {},
+	registerShortcut() {},
+	on: (event, handler) => handlers.set(event, [...(handlers.get(event) ?? []), handler]),
+	getThinkingLevel: () => "off",
+	getAllTools: () => [...tools.values()],
+};
 (await import("./extensions/index.ts")).default(pi);
-const bash = tools.get("bash");
-console.log(JSON.stringify({ hasDisplaySummary: !!bash.parameters.properties.displaySummary, promptGuidelines: bash.promptGuidelines }));`,
+let prompt = "BASE";
+for (const handler of handlers.get("before_agent_start") ?? []) {
+	const result = await handler({ type: "before_agent_start", systemPrompt: prompt });
+	if (result?.systemPrompt) prompt = result.systemPrompt;
+}
+console.log(JSON.stringify({ ownsBash: tools.has("bash"), guided: /displaySummary/.test(prompt) }));`,
 			], {
 				cwd: previousCwd,
 				env: { ...process.env, PI_CODING_AGENT_DIR: agentDir },
@@ -129,12 +166,12 @@ console.log(JSON.stringify({ hasDisplaySummary: !!bash.parameters.properties.dis
 	};
 	// Default (unset): labels on, model mode.
 	const on = runWith({});
-	assert.equal(on.hasDisplaySummary, true);
-	assert.ok(on.promptGuidelines?.join("\n").includes("displaySummary"));
-	// Explicit off: exactly the stock schema and guidance from before 1.0.112.
+	assert.equal(on.ownsBash, false);
+	assert.equal(on.guided, true);
+	// Explicit off: no guidance at all, and still no tool ownership.
 	const off = runWith({ bashIntent: "off" });
-	assert.equal(off.hasDisplaySummary, false);
-	assert.ok(!off.promptGuidelines?.join("\n").includes("displaySummary"));
+	assert.equal(off.ownsBash, false);
+	assert.equal(off.guided, false);
 });
 
 
@@ -144,7 +181,7 @@ test("Bash file-edit rows append intent without replacing their file target", ()
 		"bash-intent-file-edit",
 		{ command: "sed -i.bak 's/old/new/' stats.py", displaySummary: "Update the statistic" },
 		{ showImages: false },
-		tools.get("bash"),
+		renderersFor("bash"),
 		ui,
 		cwd,
 	) as any;
@@ -160,7 +197,7 @@ test("group summaries stay unchanged while expanded Bash rows show intent", () =
 		"bash-intent-group-read",
 		{ path: "package.json" },
 		{ showImages: false },
-		tools.get("read"),
+		renderersFor("read"),
 		ui,
 		cwd,
 	) as any;
@@ -170,7 +207,7 @@ test("group summaries stay unchanged while expanded Bash rows show intent", () =
 		"bash-intent-grouped",
 		{ command: "npm test", displaySummary: "Check the test suite" },
 		{ showImages: false },
-		tools.get("bash"),
+		renderersFor("bash"),
 		ui,
 		cwd,
 	) as any;

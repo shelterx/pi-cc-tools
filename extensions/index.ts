@@ -42,6 +42,14 @@ import {
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
+
+/** What registerToolRenderer wants back: drawing hooks only, no execution. */
+type ToolRenderers = {
+	renderShell?: "default" | "self";
+	renderCall?: (...args: any[]) => any;
+	renderResult?: (...args: any[]) => any;
+};
+
 import * as PiTui from "@earendil-works/pi-tui";
 
 // Pi 0.85+ fullscreen mouse types. The 0.79 peer typings do not export them yet.
@@ -8851,17 +8859,9 @@ export default function (pi: ExtensionAPI) {
 	const sp = (path: string) => shortPath(cwd, path);
 
 	const readTool = createReadTool(cwd);
-	pi.registerTool({
-		name: "read",
-		label: "read",
-		description: readTool.description,
-		promptSnippet: (readTool as any).promptSnippet,
-		promptGuidelines: (readTool as any).promptGuidelines,
-		parameters: readTool.parameters,
-		async execute(toolCallId, params, signal, onUpdate, ctx) {
-			// Pi's typings for this tool lag its runtime, which reads ctx.cwd/model; forward ctx anyway.
-			return (readTool.execute as (...args: unknown[]) => ReturnType<typeof readTool.execute>)(toolCallId, params, signal, onUpdate, ctx);
-		},
+	// Renderers only: Pi resolves a tool name to one owner, and another extension may
+	// route the built-in tools. registerToolRenderer keeps drawing them either way.
+	const readRenderers: ToolRenderers = {
 		renderCall(args, theme, ctx) {
 			syncToolCallStatus(ctx);
 			// SKILL.md reads: render as [skill] block matching /skill:name style
@@ -8911,7 +8911,7 @@ export default function (pi: ExtensionAPI) {
 			text += `\n${buildPreviewText(lines, false, theme, previewLimit(), lines.length, (line) => theme.fg("dim", line || " "))}`;
 			return makeText(ctx.lastComponent, withBranch(text, theme));
 		},
-	});
+	};
 
 	let intentNoticeUi: any;
 	let localIntentProblemShown = false;
@@ -8943,46 +8943,7 @@ export default function (pi: ExtensionAPI) {
 		}
 		return "";
 	};
-	const bashParameters = {
-		...bashTool.parameters,
-		properties: {
-			...bashTool.parameters.properties,
-			displaySummary: {
-				type: "string",
-				description: "Concise user-facing purpose for this command, in the user's current language. Do not include credentials, secrets, or command output.",
-			},
-		},
-	} as typeof bashTool.parameters;
-	const bashIntentGuidelines = bashIntentEnabled
-		? [
-			...((bashTool as any).promptGuidelines ?? []),
-			"When calling bash, include displaySummary: a concise user-facing purpose in the user's current language. Do not include credentials, secrets, or command output.",
-		]
-		: (bashTool as any).promptGuidelines;
-
-	pi.registerTool({
-		name: "bash",
-		label: "bash",
-		description: bashTool.description,
-		promptSnippet: (bashTool as any).promptSnippet,
-		promptGuidelines: bashIntentGuidelines,
-		parameters: bashIntentEnabled ? bashParameters : bashTool.parameters,
-		async execute(toolCallId, params, signal, onUpdate, ctx) {
-			const { displaySummary: _displaySummary, ...bashParams } = params as typeof params & { displaySummary?: string };
-			// A command that only changes files: look at them before and after, so the row
-			// can show a diff like an edit/write row. The command itself runs unchanged.
-			const fileEdit = detectBashFileEdit(typeof bashParams.command === "string" ? bashParams.command : "");
-			// Local labels are asked for only here, when a command really runs, never on redraws.
-			if (bashIntentMode === "local" && typeof bashParams.command === "string") requestLocalIntent(bashParams.command);
-			const before = fileEdit ? snapshotBashFileEdit(cwd, fileEdit) : undefined;
-			// Pi's typings lag its runtime, which builds PI_* env vars and cwd from ctx; forward ctx anyway.
-			const result = await (bashTool.execute as (...args: unknown[]) => ReturnType<typeof bashTool.execute>)(toolCallId, bashParams, signal, onUpdate, ctx);
-			if (fileEdit && before) {
-				const details = result.details && typeof result.details === "object" ? result.details : {};
-				(result as any).details = { ...details, fileEdits: collectBashFileEdits(cwd, fileEdit, before) };
-			}
-			return result;
-		},
+	const bashRenderers: ToolRenderers = {
 		renderCall(args, theme, ctx) {
 			syncToolCallStatus(ctx);
 			syncBashDuration(ctx);
@@ -9089,20 +9050,10 @@ export default function (pi: ExtensionAPI) {
 			text += `\n${buildPreviewText(nonEmpty.lines, false, theme, collapsed, nonEmpty.total, (line) => theme.fg("dim", line))}`;
 			return makeText(ctx.lastComponent, withBranch(text, theme));
 		},
-	});
+	};
 
 	const grepTool = createGrepTool(cwd);
-	pi.registerTool({
-		name: "grep",
-		label: "grep",
-		description: grepTool.description,
-		promptSnippet: (grepTool as any).promptSnippet,
-		promptGuidelines: (grepTool as any).promptGuidelines,
-		parameters: grepTool.parameters,
-		async execute(toolCallId, params, signal, onUpdate, ctx) {
-			// Pi's typings for this tool lag its runtime, which reads ctx.cwd; forward ctx anyway.
-			return (grepTool.execute as (...args: unknown[]) => ReturnType<typeof grepTool.execute>)(toolCallId, params, signal, onUpdate, ctx);
-		},
+	const grepRenderers: ToolRenderers = {
 		renderCall(args, theme, ctx) {
 			syncToolCallStatus(ctx);
 			const summary = stableCallSummary(ctx, "_callSummary", () => {
@@ -9124,7 +9075,7 @@ export default function (pi: ExtensionAPI) {
 			const details = result.details as GrepToolDetails | undefined;
 			const matches = (result.content[0]?.type === "text" ? result.content[0].text : "")
 				.split("\n")
-				.filter((line) => line.trim().length > 0);
+				.filter((line: string) => line.trim().length > 0);
 			if (matches.length === 0) return makeText(ctx.lastComponent, withBranch(theme.fg("muted", "no matches"), theme));
 			let text = theme.fg("muted", `${matches.length} matches`);
 			if (details?.truncation?.truncated) text += theme.fg("warning", " (truncated)");
@@ -9132,19 +9083,10 @@ export default function (pi: ExtensionAPI) {
 			text += `\n${buildPreviewText(matches, false, theme, previewLimit(), matches.length, (line) => theme.fg("dim", line))}`;
 			return makeText(ctx.lastComponent, withBranch(text, theme));
 		},
-	});
+	};
 
 	const findTool = createFindTool(cwd);
-	pi.registerTool({
-		name: "find",
-		label: "find",
-		description: findTool.description,
-		promptSnippet: (findTool as any).promptSnippet,
-		promptGuidelines: (findTool as any).promptGuidelines,
-		parameters: findTool.parameters,
-		async execute(toolCallId, params, signal, onUpdate, ctx) {
-			return (findTool.execute as (...args: unknown[]) => ReturnType<typeof findTool.execute>)(toolCallId, params, signal, onUpdate, ctx);
-		},
+	const findRenderers: ToolRenderers = {
 		renderCall(args, theme, ctx) {
 			syncToolCallStatus(ctx);
 			const summary = stableCallSummary(ctx, "_callSummary", () => {
@@ -9165,7 +9107,7 @@ export default function (pi: ExtensionAPI) {
 			setToolStatus(ctx, ctx.isError ? "error" : "success");
 			const items = (result.content[0]?.type === "text" ? result.content[0].text : "")
 				.split("\n")
-				.filter((line) => line.trim().length > 0);
+				.filter((line: string) => line.trim().length > 0);
 			if (items.length === 0) return makeText(ctx.lastComponent, withBranch(theme.fg("muted", "no files found"), theme));
 			let text = theme.fg("muted", `${items.length} files`);
 			if (!expanded) return makeText(ctx.lastComponent, withBranch(`${text}${toolOutputDetailHint(theme, expanded)}`, theme));
@@ -9185,19 +9127,10 @@ export default function (pi: ExtensionAPI) {
 			text += `\n${findLines.join('\n')}`;
 			return makeText(ctx.lastComponent, withBranch(text, theme));
 		},
-	});
+	};
 
 	const lsTool = createLsTool(cwd);
-	pi.registerTool({
-		name: "ls",
-		label: "ls",
-		description: lsTool.description,
-		promptSnippet: (lsTool as any).promptSnippet,
-		promptGuidelines: (lsTool as any).promptGuidelines,
-		parameters: lsTool.parameters,
-		async execute(toolCallId, params, signal, onUpdate, ctx) {
-			return (lsTool.execute as (...args: unknown[]) => ReturnType<typeof lsTool.execute>)(toolCallId, params, signal, onUpdate, ctx);
-		},
+	const lsRenderers: ToolRenderers = {
 		renderCall(args, theme, ctx) {
 			syncToolCallStatus(ctx);
 			const summary = stableCallSummary(ctx, "_callSummary", () => sp(args.path ?? "."));
@@ -9214,7 +9147,7 @@ export default function (pi: ExtensionAPI) {
 			setToolStatus(ctx, ctx.isError ? "error" : "success");
 			const items = (result.content[0]?.type === "text" ? result.content[0].text : "")
 				.split("\n")
-				.filter((line) => line.trim().length > 0);
+				.filter((line: string) => line.trim().length > 0);
 			if (items.length === 0) return makeText(ctx.lastComponent, withBranch(theme.fg("muted", "empty directory"), theme));
 			let text = theme.fg("muted", `${items.length} entries`);
 			if (!expanded) return makeText(ctx.lastComponent, withBranch(`${text}${toolOutputDetailHint(theme, expanded)}`, theme));
@@ -9238,41 +9171,10 @@ export default function (pi: ExtensionAPI) {
 			text += `\n${treeLines.join('\n')}`;
 			return makeText(ctx.lastComponent, withBranch(text, theme));
 		},
-	});
+	};
 
 	const writeTool = createWriteTool(cwd);
-	pi.registerTool({
-		name: "write",
-		label: "write",
-		description: writeTool.description,
-		promptSnippet: (writeTool as any).promptSnippet,
-		promptGuidelines: (writeTool as any).promptGuidelines,
-		parameters: writeTool.parameters,
-		async execute(toolCallId, params, signal, onUpdate, ctx) {
-			const fp = params.path ?? (params as any).file_path ?? "";
-			const fullPath = fp ? resolve(cwd, fp) : "";
-			const existedBefore = !!fullPath && fileExistsForTool(cwd, fp);
-			WRITE_EXISTED_BEFORE.set(toolCallId, existedBefore);
-			// Drained by renderResult; without a UI nothing drains it, so keep the newest only.
-			trimOldestEntries(WRITE_EXISTED_BEFORE, RTK_TOOL_RECORD_LIMIT);
-			let old: string | null = null;
-			try {
-				if (fullPath && existedBefore) old = readFileSync(fullPath, "utf-8");
-			} catch {
-				old = null;
-			}
-			const result = await (writeTool.execute as (...args: unknown[]) => ReturnType<typeof writeTool.execute>)(toolCallId, params, signal, onUpdate, ctx);
-			const content = params.content ?? "";
-			if (old !== null && old !== content) {
-				const diff = parseDiff(old, content);
-				(result as any).details = { _type: "diff", summary: summarizeDiff(diff.added, diff.removed), diff, language: lang(fp) };
-			} else if (old === null) {
-				(result as any).details = { _type: "new", lines: lineCount(content), filePath: fp };
-			} else if (old === content) {
-				(result as any).details = { _type: "noChange" };
-			}
-			return result;
-		},
+	const writeRenderers: ToolRenderers = {
 		renderCall(args, theme, ctx) {
 			const fp = args?.path ?? (args as any)?.file_path ?? "";
 			const revealSummary = shouldRevealCallArgs(ctx) || (!!fp && hasOwnArg(args, "content"));
@@ -9364,7 +9266,7 @@ export default function (pi: ExtensionAPI) {
 			}
 			return makeText(ctx.lastComponent, withBranch(theme.fg("success", "Written"), theme));
 		},
-	});
+	};
 
 	const editTool = createEditTool(cwd);
 	// The live preview and execute() share one look at the file, taken before the edit runs: what the row shows live is
@@ -9374,57 +9276,11 @@ export default function (pi: ExtensionAPI) {
 		if (!localized) EDIT_LOCALIZED.set(toolCallId, localized = computeLocalizedEditDiffs(filePath, operations, cwd));
 		return localized;
 	};
-	pi.registerTool({
-		name: "edit",
-		label: "edit",
+	const editRenderers: ToolRenderers = {
 		// Pi's built-in edit draws its own shell (no padding); ours uses the standard one, like
 		// every other tool. Without this, older pi falls back to the built-in "self" shell
 		// while pi 1.4+ uses "default", so the row shifted by a column between versions.
 		renderShell: "default",
-		description: editTool.description,
-		promptSnippet: (editTool as any).promptSnippet,
-		promptGuidelines: (editTool as any).promptGuidelines,
-		parameters: editTool.parameters,
-		async execute(toolCallId, params, signal, onUpdate, ctx) {
-			const fp = params.path ?? (params as any).file_path ?? "";
-			const operations = getEditOperations(params);
-			const localizedDiffs = await localizeEditOnce(toolCallId, fp, operations);
-			EDIT_LOCALIZED.delete(toolCallId);
-			const result = await (editTool.execute as (...args: unknown[]) => ReturnType<typeof editTool.execute>)(toolCallId, params, signal, onUpdate, ctx);
-			if (operations.length === 0) return result;
-			const { diffs, summary, totalLines, totalHunks } = summarizeEditOperations(operations);
-			const baseDetails = (((result as any).details ?? {}) as Record<string, unknown>);
-			// null: the edits could not be located, and the row showed (and keeps showing) the diff without file line numbers.
-			const preview = localizedDiffs?.map((entry) => entry.saved) ?? null;
-			if (operations.length === 1) {
-				const localized = localizedDiffs?.[0];
-				const editLine = localized?.line ?? (typeof baseDetails.firstChangedLine === "number" ? baseDetails.firstChangedLine : 0);
-				const diff = localized?.diff ?? diffs[0];
-				(result as any).details = {
-					...baseDetails,
-					_type: "editInfo",
-					summary,
-					editLine,
-					hunks: countDiffHunks(diff),
-					added: diff?.added ?? 0,
-					removed: diff?.removed ?? 0,
-					preview,
-				};
-				return result;
-			}
-			(result as any).details = {
-				...baseDetails,
-				_type: "multiEditInfo",
-				summary,
-				editCount: operations.length,
-				diffLineCount: totalLines,
-				hunks: totalHunks,
-				totalAdded: diffs.reduce((sum, diff) => sum + diff.added, 0),
-				totalRemoved: diffs.reduce((sum, diff) => sum + diff.removed, 0),
-				preview,
-			};
-			return result;
-		},
 		renderCall(args, theme, ctx) {
 			const fp = args?.path ?? (args as any)?.file_path ?? "";
 			const operations = getEditOperations(args);
@@ -9495,7 +9351,174 @@ export default function (pi: ExtensionAPI) {
 			}
 			return makeText(ctx.lastComponent, withBranch(theme.fg("success", "Applied"), theme));
 		},
+	};
+
+	// Pi gives a tool name exactly one owner, and another extension may route the built-ins
+	// (pi-remote-shell, the ssh and gondolin examples). Drawing them therefore cannot mean owning
+	// them: the renderers go to registerToolRenderer, and the work the removed execute() wrappers
+	// did moves to the tool events — the before-state has to be captured in tool_call, the derived
+	// details attached in tool_result.
+	const bashFileEditBefore = new Map<string, { edit: BashFileEdit; before: Map<string, string | null | undefined> }>();
+	const writeBefore = new Map<string, string | null>();
+	const editPending = new Map<string, { operations: Array<{ oldText: string; newText: string }>; localized: Promise<LocalizedEditDiff[] | null> }>();
+
+	/** Keep the newest entries; nothing else retires these records. */
+	const keepNewest = (...maps: Array<Map<string, unknown>>) => {
+		for (const map of maps) {
+			while (map.size > RTK_TOOL_RECORD_LIMIT) {
+				const oldest = map.keys().next().value as string | undefined;
+				if (oldest === undefined) break;
+				map.delete(oldest);
+			}
+		}
+	};
+
+	const inputPath = (input: Record<string, unknown>) =>
+		typeof input.path === "string" ? input.path : typeof input.file_path === "string" ? input.file_path : "";
+
+	pi.on("tool_call", async (event) => {
+		try {
+			const input = event.input as Record<string, unknown>;
+			if (event.toolName === "bash") {
+				const command = typeof input.command === "string" ? input.command : "";
+				if (!command) return;
+				// Local labels are asked for only when a command really runs, never on redraws.
+				if (bashIntentMode === "local") requestLocalIntent(command);
+				const edit = detectBashFileEdit(command);
+				if (!edit) return;
+				bashFileEditBefore.set(event.toolCallId, { edit, before: snapshotBashFileEdit(cwd, edit) });
+				keepNewest(bashFileEditBefore);
+				return;
+			}
+			if (event.toolName === "write") {
+				const fp = inputPath(input);
+				const fullPath = fp ? resolve(cwd, fp) : "";
+				const existedBefore = !!fullPath && fileExistsForTool(cwd, fp);
+				WRITE_EXISTED_BEFORE.set(event.toolCallId, existedBefore);
+				let old: string | null = null;
+				try {
+					if (fullPath && existedBefore) old = readFileSync(fullPath, "utf-8");
+				} catch {
+					old = null;
+				}
+				writeBefore.set(event.toolCallId, old);
+				keepNewest(WRITE_EXISTED_BEFORE, writeBefore);
+				return;
+			}
+			if (event.toolName === "edit") {
+				const fp = inputPath(input);
+				const operations = getEditOperations(input);
+				// Locate the edits against the file as it is now: after execution the old text is gone.
+				const localized = localizeEditOnce(event.toolCallId, fp, operations);
+				editPending.set(event.toolCallId, { operations, localized });
+				keepNewest(editPending);
+			}
+		} catch {
+			// A row that cannot prepare its diff must never break the tool call.
+		}
 	});
+
+	pi.on("tool_result", async (event) => {
+		const id = event.toolCallId;
+		const input = event.input as Record<string, unknown>;
+		const base = (event.details && typeof event.details === "object" ? event.details : {}) as Record<string, unknown>;
+		try {
+			if (event.toolName === "bash") {
+				const state = bashFileEditBefore.get(id);
+				if (!state) return;
+				bashFileEditBefore.delete(id);
+				return { details: { ...base, fileEdits: collectBashFileEdits(cwd, state.edit, state.before) } };
+			}
+			if (event.toolName === "write") {
+				if (!writeBefore.has(id)) return;
+				const old = writeBefore.get(id) as string | null;
+				writeBefore.delete(id);
+				if (event.isError) return;
+				const fp = inputPath(input);
+				const content = typeof input.content === "string" ? input.content : "";
+				if (old !== null && old !== content) {
+					const diff = parseDiff(old, content);
+					return { details: { ...base, _type: "diff", summary: summarizeDiff(diff.added, diff.removed), diff, language: lang(fp) } };
+				}
+				if (old === null) return { details: { ...base, _type: "new", lines: lineCount(content), filePath: fp } };
+				if (old === content) return { details: { ...base, _type: "noChange" } };
+				return;
+			}
+			if (event.toolName === "edit") {
+				const pending = editPending.get(id);
+				if (!pending) return;
+				editPending.delete(id);
+				if (event.isError || pending.operations.length === 0) return;
+				const localizedDiffs = await pending.localized.catch(() => null);
+				const { diffs, summary, totalLines, totalHunks } = summarizeEditOperations(pending.operations);
+				// null: the edits could not be located, and the row keeps the diff without file line numbers.
+				const preview = localizedDiffs?.map((entry) => entry.saved) ?? null;
+				if (pending.operations.length === 1) {
+					const localized = localizedDiffs?.[0];
+					const editLine = localized?.line ?? (typeof base.firstChangedLine === "number" ? base.firstChangedLine : 0);
+					const diff = localized?.diff ?? diffs[0];
+					return {
+						details: {
+							...base,
+							_type: "editInfo",
+							summary,
+							editLine,
+							hunks: countDiffHunks(diff),
+							added: diff?.added ?? 0,
+							removed: diff?.removed ?? 0,
+							preview,
+						},
+					};
+				}
+				return {
+					details: {
+						...base,
+						_type: "multiEditInfo",
+						summary,
+						editCount: pending.operations.length,
+						diffLineCount: totalLines,
+						hunks: totalHunks,
+						totalAdded: diffs.reduce((sum, diff) => sum + diff.added, 0),
+						totalRemoved: diffs.reduce((sum, diff) => sum + diff.removed, 0),
+						preview,
+					},
+				};
+			}
+		} catch {
+			// Fall back to the details pi produced.
+		}
+	});
+
+	const builtInToolRenderers: Record<string, ToolRenderers> = {
+		read: readRenderers,
+		bash: bashRenderers,
+		edit: editRenderers,
+		write: writeRenderers,
+		grep: grepRenderers,
+		find: findRenderers,
+		ls: lsRenderers,
+	};
+
+	const registerToolRenderer = (pi as any).registerToolRenderer as
+		| ((resolver: (name: string, next: () => unknown) => unknown) => void)
+		| undefined;
+	if (typeof registerToolRenderer === "function") {
+		registerToolRenderer.call(pi, (name: string, next: () => unknown) => builtInToolRenderers[name] ?? next());
+	} else {
+		// Older pi: draw the seven the way this package always has, by owning them.
+		for (const tool of [readTool, bashTool, editTool, writeTool, grepTool, findTool, lsTool]) {
+			const renderers = builtInToolRenderers[tool.name];
+			if (renderers) pi.registerTool({ ...tool, ...renderers } as any);
+		}
+	}
+
+	// `displaySummary` used to live in the bash schema, which only the tool's owner can change.
+	// Pi passes unknown arguments through, so the instruction moves to the system prompt.
+	if (bashIntentEnabled) {
+		pi.on("before_agent_start", async (event) => ({
+			systemPrompt: `${event.systemPrompt}\n\nWhen calling bash, include displaySummary: a concise user-facing purpose in the user's current language. Do not include credentials, secrets, or command output.`,
+		}));
+	}
 
 	const wrappedOpenAiTools = new Set<string>();
 	const registerOpenAiToolOverrides = (): void => {

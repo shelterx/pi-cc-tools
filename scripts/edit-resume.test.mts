@@ -16,9 +16,28 @@ initTheme("dark", false);
 Object.defineProperty(process.stdout, "columns", { configurable: true, value: 120 });
 
 const tools = new Map<string, any>();
-const fakePi = { registerTool: (tool: any) => tools.set(tool.name, tool), registerCommand() {}, registerShortcut() {}, on() {}, getThinkingLevel: () => "off", getAllTools: () => [...tools.values()] };
+const resolvers: Array<(name: string, next: () => unknown) => any> = [];
+const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
+const fakePi = {
+	registerTool: (tool: any) => tools.set(tool.name, tool),
+	registerToolRenderer: (resolver: any) => resolvers.push(resolver),
+	registerCommand() {},
+	registerShortcut() {},
+	on: (event: string, handler: any) => handlers.set(event, [...(handlers.get(event) ?? []), handler]),
+	getThinkingLevel: () => "off",
+	getAllTools: () => [...tools.values()],
+};
 (await import("../extensions/index.ts")).default(fakePi as any);
-const edit = tools.get("edit");
+/** The drawing hooks this package contributes for a built-in tool. */
+const renderersFor = (name: string) => {
+	for (const resolver of resolvers) {
+		const renderers = resolver(name, () => undefined);
+		if (renderers) return renderers;
+	}
+	return undefined;
+};
+const { createEditTool } = await import("@earendil-works/pi-coding-agent");
+const edit = { execute: (createEditTool as any)(process.cwd()).execute };
 
 const cwd = mkdtempSync(join(tmpdir(), "edit-resume-"));
 const fakeUi = { requestRender() {} };
@@ -45,14 +64,21 @@ function newCall(edits: Edits, lines = rows(0, 120), path = join(cwd, `file${cal
 	writeFileSync(path, `${lines.join("\n")}\n`);
 	const args = { path, edits };
 	const id = `call-${calls++}`;
-	return { id, args, path, row: () => new ToolExecutionComponent("edit", id, args, { showImages: false }, edit, fakeUi as any, cwd) as any };
+	return { id, args, path, row: () => new ToolExecutionComponent("edit", id, args, { showImages: false }, renderersFor("edit"), fakeUi as any, cwd) as any };
 }
 
 // What Pi does once the model has finished writing the call: draw it, then run it.
 async function run(call: ReturnType<typeof newCall>, live: any) {
 	let result: any;
 	try {
-		result = { ...(await edit.execute(call.id, call.args, undefined, undefined, {})), isError: false };
+		const ctx = { ui: fakeUi, hasUI: false };
+		for (const handler of handlers.get("tool_call") ?? []) await handler({ type: "tool_call", toolName: "edit", toolCallId: call.id, input: call.args }, ctx);
+		const raw = await edit.execute(call.id, call.args, undefined, undefined, {});
+		for (const handler of handlers.get("tool_result") ?? []) {
+			const patched = await handler({ type: "tool_result", toolName: "edit", toolCallId: call.id, input: call.args, details: raw.details, isError: false }, ctx);
+			if (patched?.details) raw.details = patched.details;
+		}
+		result = { ...raw, isError: false };
 	} catch (error) {
 		result = { content: [{ type: "text", text: (error as Error).message }], isError: true };
 	}

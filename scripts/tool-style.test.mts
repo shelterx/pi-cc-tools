@@ -28,8 +28,10 @@ themes.initTheme("dark", false);
 
 const tools = new Map<string, any>();
 const handlers = new Map<string, Array<(event: unknown, ctx: unknown) => unknown>>();
+const resolvers: Array<(name: string, next: () => unknown) => any> = [];
 const fakePi = {
 	registerTool: (tool: any) => tools.set(tool.name, tool),
+	registerToolRenderer: (resolver: any) => resolvers.push(resolver),
 	registerCommand() {},
 	registerShortcut() {},
 	on: (event: string, handler: any) => handlers.set(event, [...(handlers.get(event) ?? []), handler]),
@@ -37,6 +39,34 @@ const fakePi = {
 	getAllTools: () => [...tools.values()],
 };
 (await import("../extensions/index.ts")).default(fakePi as any);
+/** The drawing hooks this package contributes for a built-in tool. */
+const renderersFor = (name: string) => {
+	for (const resolver of resolvers) {
+		const renderers = resolver(name, () => undefined);
+		if (renderers) return renderers;
+	}
+	return undefined;
+};
+/** Run a bash command the way pi does: the call hook, the shell, then the result hook. */
+async function runBash(id: string, input: Record<string, unknown>) {
+	const ctx = { ui, hasUI: false };
+	for (const handler of handlers.get("tool_call") ?? []) await handler({ type: "tool_call", toolName: "bash", toolCallId: id, input }, ctx);
+	const { execSync } = await import("node:child_process");
+	let text = "";
+	let isError = false;
+	try {
+		text = String(execSync(String(input.command), { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }));
+	} catch (error) {
+		isError = true;
+		text = (error as Error).message;
+	}
+	const details: any = { exitCode: isError ? 1 : 0 };
+	for (const handler of handlers.get("tool_result") ?? []) {
+		const patched = await handler({ type: "tool_result", toolName: "bash", toolCallId: id, input, details, isError }, ctx);
+		if (patched?.details) Object.assign(details, patched.details);
+	}
+	return { content: [{ type: "text", text }], details, isError };
+}
 
 test.after(() => {
 	process.chdir(previousCwd);
@@ -62,7 +92,7 @@ async function settle(component: any, width = 100): Promise<string[]> {
 	throw new Error("row never settled");
 }
 
-function finishedRow(name: string, args: any, text = "ok", details?: unknown, definition = tools.get(name)) {
+function finishedRow(name: string, args: any, text = "ok", details?: unknown, definition = renderersFor(name)) {
 	const row = new ToolExecutionComponent(name, `${name}-${Math.random()}`, args, { showImages: false }, definition, ui, cwd) as any;
 	row.setArgsComplete();
 	row.updateResult({ content: [{ type: "text", text }], details, isError: false }, false);
@@ -94,7 +124,7 @@ test("a tool without its own summary shows its argument, not its name twice", ()
 
 test("edit rows start in the same column as every other row", async () => {
 	writeFileSync(join(cwd, "s.py"), "a = 1\nb = 2\n");
-	const edit = new ToolExecutionComponent("edit", "edit-1", { path: "s.py", edits: [{ oldText: "b = 2", newText: "b = 3" }] }, { showImages: false }, tools.get("edit"), ui, cwd) as any;
+	const edit = new ToolExecutionComponent("edit", "edit-1", { path: "s.py", edits: [{ oldText: "b = 2", newText: "b = 3" }] }, { showImages: false }, renderersFor("edit"), ui, cwd) as any;
 	edit.setArgsComplete();
 	const editLines = (await settle(edit)).filter((line) => !/^─+$/.test(line.trim()));
 	const readLine = visible(finishedRow("read", { path: "s.py" }, "a = 1").render(100))[0];
@@ -111,20 +141,20 @@ test("a past prompt is one line marked ❯", () => {
 test("a bash command that only edits a file is drawn as an edit with its diff", async () => {
 	writeFileSync(join(cwd, "stats.py"), "def mean(values):\n    return 0\n");
 	const command = "sed -i.bak 's/return 0/return 1/' stats.py";
-	const result = await tools.get("bash").execute("bash-sed", { command }, undefined, undefined);
+	const result = await runBash("bash-sed", { command });
 	assert.equal(readFileSync(join(cwd, "stats.py"), "utf8"), "def mean(values):\n    return 1\n", "the command ran unchanged");
 	const [edit] = result.details.fileEdits;
 	assert.equal(edit.path, "stats.py");
 	assert.equal(edit.diff.added, 1);
 	assert.equal(edit.diff.removed, 1);
-	const row = new ToolExecutionComponent("bash", "bash-sed", { command }, { showImages: false }, tools.get("bash"), ui, cwd) as any;
+	const row = new ToolExecutionComponent("bash", "bash-sed", { command }, { showImages: false }, renderersFor("bash"), ui, cwd) as any;
 	row.setArgsComplete();
 	row.updateResult(result, false);
 	const lines = await settle(row);
 	assert.match(lines[0], /^ ● Edit \(sed\) stats\.py/);
 	assert.ok(lines.some((line) => /return 1/.test(line)), "shows the changed line");
 	// A successful edit that prints "exit code: 1" is still drawn as an edit.
-	const mentions = new ToolExecutionComponent("bash", "bash-sed-2", { command }, { showImages: false }, tools.get("bash"), ui, cwd) as any;
+	const mentions = new ToolExecutionComponent("bash", "bash-sed-2", { command }, { showImages: false }, renderersFor("bash"), ui, cwd) as any;
 	mentions.setArgsComplete();
 	mentions.updateResult({ ...result, content: [{ type: "text", text: "exit code: 1" }] }, false);
 	assert.match((await settle(mentions))[0], /^ ● Edit \(sed\) stats\.py/);
@@ -202,7 +232,7 @@ test("the status line under a command is dim, as in pi-polish; errors stay red",
 	assert.ok(grep.includes(`${dim}2 matches`), JSON.stringify(grep));
 	const bash = statusOf(finishedRow("bash", { command: "ls" }, "a\nb"));
 	assert.ok(bash.includes(`${dim}Done`), JSON.stringify(bash));
-	const failed = new ToolExecutionComponent("read", "read-err", { path: "missing.ts" }, { showImages: false }, tools.get("read"), ui, cwd) as any;
+	const failed = new ToolExecutionComponent("read", "read-err", { path: "missing.ts" }, { showImages: false }, renderersFor("read"), ui, cwd) as any;
 	failed.setArgsComplete();
 	failed.updateResult({ content: [{ type: "text", text: "ENOENT: no such file" }], isError: true }, false);
 	const errorLine = statusOf(failed);
@@ -212,7 +242,7 @@ test("the status line under a command is dim, as in pi-polish; errors stay red",
 test("a failed command shows its exit code, or Failed when it has none", () => {
 	const error = themes.theme.getFgAnsi("error");
 	const rowOf = (text: string, isError: boolean, expanded = false) => {
-		const row = new ToolExecutionComponent("bash", `bash-${Math.random()}`, { command: "x" }, { showImages: false }, tools.get("bash"), ui, cwd) as any;
+		const row = new ToolExecutionComponent("bash", `bash-${Math.random()}`, { command: "x" }, { showImages: false }, renderersFor("bash"), ui, cwd) as any;
 		row.setArgsComplete();
 		row.setExpanded(expanded);
 		row.updateResult({ content: [{ type: "text", text }], isError }, false);
@@ -244,7 +274,7 @@ test("a running command's source keeps its color; only status lines are dim", as
 	const dim = themes.theme.getFgAnsi("dim");
 	await fire("agent_start");
 	try {
-		const row = new ToolExecutionComponent("bash", "bash-running", { command: "for f in *.py; do\n  echo $f\ndone" }, { showImages: false }, tools.get("bash"), ui, cwd) as any;
+		const row = new ToolExecutionComponent("bash", "bash-running", { command: "for f in *.py; do\n  echo $f\ndone" }, { showImages: false }, renderersFor("bash"), ui, cwd) as any;
 		row.setArgsComplete();
 		row.markExecutionStarted();
 		const lines = row.render(100);
