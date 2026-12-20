@@ -112,7 +112,19 @@ test("a past prompt is one line marked ❯", () => {
 test("a bash command that only edits a file is drawn as an edit with its diff", async () => {
 	writeFileSync(join(cwd, "stats.py"), "def mean(values):\n    return 0\n");
 	const command = "sed -i.bak 's/return 0/return 1/' stats.py";
-	const result = await tools.get("bash").execute("bash-sed", { command }, undefined, undefined);
+	// The file-edit enrichment lives in bash's execute(), which only runs while the tool is
+	// owned. Modern Pi draws bash without owning it, so execute through a legacy registry and
+	// render the same result with the drawn renderer below.
+	const legacy = toolRegistry({ modern: false });
+	(await import("../extensions/index.ts")).default({
+		...legacy.registration,
+		registerCommand() {},
+		registerShortcut() {},
+		on() {},
+		getThinkingLevel: () => "off",
+		getAllTools: () => [...legacy.tools.values()],
+	} as any);
+	const result = await legacy.tools.get("bash").execute("bash-sed", { command }, undefined, undefined);
 	assert.equal(readFileSync(join(cwd, "stats.py"), "utf8"), "def mean(values):\n    return 1\n", "the command ran unchanged");
 	const [edit] = result.details.fileEdits;
 	assert.equal(edit.path, "stats.py");

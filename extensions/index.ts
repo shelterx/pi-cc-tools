@@ -8952,9 +8952,17 @@ export default function (pi: ExtensionAPI) {
 		},
 	};
 
+	// bash/write/edit are extracted from their tool definitions, so they lose the
+	// contextual typing an inline renderCall/renderResult gets. Keep them loose here
+	// rather than restating three parameter/detail pairs.
+	type MutableRenderers = {
+		renderShell?: "default" | "self";
+		renderCall?: (...args: any[]) => any;
+		renderResult?: (...args: any[]) => any;
+	};
 	// Pi 1.0.1+ can style historical calls without registering or activating a tool.
 	// Keep the compatibility type local: the 0.79 SDK has no renderer API.
-	type Renderer = typeof readDisplay | typeof grepDisplay | typeof findDisplay | typeof lsDisplay;
+	type Renderer = typeof readDisplay | typeof grepDisplay | typeof findDisplay | typeof lsDisplay | MutableRenderers;
 	const api = pi as ExtensionAPI & {
 		registerToolRenderer?: (resolver: (name: string, next: () => Renderer | undefined) => Renderer | undefined) => void;
 	};
@@ -9026,30 +9034,16 @@ export default function (pi: ExtensionAPI) {
 		]
 		: bashPrompt.promptGuidelines;
 
-	pi.registerTool({
-		name: "bash",
-		label: "bash",
-		description: bashTool.description,
-		...("outputSchema" in bashTool ? { outputSchema: bashTool.outputSchema } : {}),
-		promptSnippet: bashPrompt.promptSnippet,
-		promptGuidelines: bashIntentGuidelines,
-		parameters: bashIntentEnabled ? bashParameters : bashTool.parameters,
-		async execute(toolCallId, params, signal, onUpdate, ctx) {
-			const { displaySummary: _displaySummary, ...bashParams } = params as typeof params & { displaySummary?: string };
-			// A command that only changes files: look at them before and after, so the row
-			// can show a diff like an edit/write row. The command itself runs unchanged.
-			const fileEdit = detectBashFileEdit(typeof bashParams.command === "string" ? bashParams.command : "");
-			// Local labels are asked for only here, when a command really runs, never on redraws.
-			if (bashIntentMode === "local" && typeof bashParams.command === "string") requestLocalIntent(bashParams.command);
-			const before = fileEdit ? snapshotBashFileEdit(cwd, fileEdit) : undefined;
-			// Pi's typings lag its runtime, which builds PI_* env vars and cwd from ctx; forward ctx anyway.
-			const result = await (bashTool.execute as (...args: unknown[]) => ReturnType<typeof bashTool.execute>)(toolCallId, bashParams, signal, onUpdate, ctx);
-			if (fileEdit && before) {
-				const details = result.details && typeof result.details === "object" ? result.details : {};
-				(result as any).details = { ...details, fileEdits: collectBashFileEdits(cwd, fileEdit, before) };
-			}
-			return result;
-		},
+	// promptGuidelines and the displaySummary schema only travel with a registered tool, so
+	// when bash is drawn rather than owned the guidance has to reach the model another way.
+	// Pi passes unknown arguments through, so the row still sees displaySummary.
+	if (bashIntentEnabled && registerRenderer) {
+		pi.on("before_agent_start", async (event) => ({
+			systemPrompt: `${event.systemPrompt}\n\nWhen calling bash, include displaySummary: a concise user-facing purpose in the user's current language. Do not include credentials, secrets, or command output.`,
+		}));
+	}
+
+	const bashDisplay: MutableRenderers = {
 		renderCall(args, theme, ctx) {
 			syncToolCallStatus(ctx);
 			syncBashDuration(ctx);
@@ -9156,7 +9150,36 @@ export default function (pi: ExtensionAPI) {
 			text += `\n${buildPreviewText(nonEmpty.lines, false, theme, collapsed, nonEmpty.total, (line) => theme.fg("dim", line))}`;
 			return makeText(ctx.lastComponent, withBranch(text, theme));
 		},
-	});
+	};
+
+	if (!registerRenderer) {
+		pi.registerTool({
+			name: "bash",
+			label: "bash",
+			description: bashTool.description,
+			...("outputSchema" in bashTool ? { outputSchema: bashTool.outputSchema } : {}),
+			promptSnippet: bashPrompt.promptSnippet,
+			promptGuidelines: bashIntentGuidelines,
+			parameters: bashIntentEnabled ? bashParameters : bashTool.parameters,
+			async execute(toolCallId, params, signal, onUpdate, ctx) {
+				const { displaySummary: _displaySummary, ...bashParams } = params as typeof params & { displaySummary?: string };
+				// A command that only changes files: look at them before and after, so the row
+				// can show a diff like an edit/write row. The command itself runs unchanged.
+				const fileEdit = detectBashFileEdit(typeof bashParams.command === "string" ? bashParams.command : "");
+				// Local labels are asked for only here, when a command really runs, never on redraws.
+				if (bashIntentMode === "local" && typeof bashParams.command === "string") requestLocalIntent(bashParams.command);
+				const before = fileEdit ? snapshotBashFileEdit(cwd, fileEdit) : undefined;
+				// Pi's typings lag its runtime, which builds PI_* env vars and cwd from ctx; forward ctx anyway.
+				const result = await (bashTool.execute as (...args: unknown[]) => ReturnType<typeof bashTool.execute>)(toolCallId, bashParams, signal, onUpdate, ctx);
+				if (fileEdit && before) {
+					const details = result.details && typeof result.details === "object" ? result.details : {};
+					(result as any).details = { ...details, fileEdits: collectBashFileEdits(cwd, fileEdit, before) };
+				}
+				return result;
+			},
+		...bashDisplay,
+		});
+	}
 
 	const grepDisplay: Display<ReturnType<typeof createGrepTool>["parameters"], GrepToolDetails> = {
 		renderCall(args, theme, ctx) {
@@ -9329,37 +9352,7 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	const writeTool = createWriteTool(cwd);
-	pi.registerTool({
-		name: "write",
-		label: "write",
-		description: writeTool.description,
-		...promptMetadata(createWriteToolDefinition(cwd)),
-		parameters: writeTool.parameters,
-		async execute(toolCallId, params, signal, onUpdate, ctx) {
-			const fp = params.path ?? (params as any).file_path ?? "";
-			const fullPath = fp ? resolve(cwd, fp) : "";
-			const existedBefore = !!fullPath && fileExistsForTool(cwd, fp);
-			WRITE_EXISTED_BEFORE.set(toolCallId, existedBefore);
-			// Drained by renderResult; without a UI nothing drains it, so keep the newest only.
-			trimOldestEntries(WRITE_EXISTED_BEFORE, RTK_TOOL_RECORD_LIMIT);
-			let old: string | null = null;
-			try {
-				if (fullPath && existedBefore) old = readFileSync(fullPath, "utf-8");
-			} catch {
-				old = null;
-			}
-			const result = await (writeTool.execute as (...args: unknown[]) => ReturnType<typeof writeTool.execute>)(toolCallId, params, signal, onUpdate, ctx);
-			const content = params.content ?? "";
-			if (old !== null && old !== content) {
-				const diff = parseDiff(old, content);
-				(result as any).details = { _type: "diff", summary: summarizeDiff(diff.added, diff.removed), diff, language: lang(fp) };
-			} else if (old === null) {
-				(result as any).details = { _type: "new", lines: lineCount(content), filePath: fp };
-			} else if (old === content) {
-				(result as any).details = { _type: "noChange" };
-			}
-			return result;
-		},
+	const writeDisplay: MutableRenderers = {
 		renderCall(args, theme, ctx) {
 			const fp = args?.path ?? (args as any)?.file_path ?? "";
 			const revealSummary = shouldRevealCallArgs(ctx) || (!!fp && hasOwnArg(args, "content"));
@@ -9451,7 +9444,43 @@ export default function (pi: ExtensionAPI) {
 			}
 			return makeText(ctx.lastComponent, withBranch(theme.fg("success", "Written"), theme));
 		},
-	});
+	};
+
+	if (!registerRenderer) {
+		pi.registerTool({
+			name: "write",
+			label: "write",
+			description: writeTool.description,
+			...promptMetadata(createWriteToolDefinition(cwd)),
+			parameters: writeTool.parameters,
+			async execute(toolCallId, params, signal, onUpdate, ctx) {
+				const fp = params.path ?? (params as any).file_path ?? "";
+				const fullPath = fp ? resolve(cwd, fp) : "";
+				const existedBefore = !!fullPath && fileExistsForTool(cwd, fp);
+				WRITE_EXISTED_BEFORE.set(toolCallId, existedBefore);
+				// Drained by renderResult; without a UI nothing drains it, so keep the newest only.
+				trimOldestEntries(WRITE_EXISTED_BEFORE, RTK_TOOL_RECORD_LIMIT);
+				let old: string | null = null;
+				try {
+					if (fullPath && existedBefore) old = readFileSync(fullPath, "utf-8");
+				} catch {
+					old = null;
+				}
+				const result = await (writeTool.execute as (...args: unknown[]) => ReturnType<typeof writeTool.execute>)(toolCallId, params, signal, onUpdate, ctx);
+				const content = params.content ?? "";
+				if (old !== null && old !== content) {
+					const diff = parseDiff(old, content);
+					(result as any).details = { _type: "diff", summary: summarizeDiff(diff.added, diff.removed), diff, language: lang(fp) };
+				} else if (old === null) {
+					(result as any).details = { _type: "new", lines: lineCount(content), filePath: fp };
+				} else if (old === content) {
+					(result as any).details = { _type: "noChange" };
+				}
+				return result;
+			},
+		...writeDisplay,
+		});
+	}
 
 	const editTool = createEditTool(cwd);
 	// The live preview and execute() share one look at the file, taken before the edit runs: what the row shows live is
@@ -9461,56 +9490,10 @@ export default function (pi: ExtensionAPI) {
 		if (!localized) EDIT_LOCALIZED.set(toolCallId, localized = computeLocalizedEditDiffs(filePath, operations, cwd));
 		return localized;
 	};
-	pi.registerTool({
-		name: "edit",
-		label: "edit",
-		// Pi's built-in edit draws its own shell (no padding); ours uses the standard one, like
-		// every other tool. Without this, older pi falls back to the built-in "self" shell
-		// while pi 1.4+ uses "default", so the row shifted by a column between versions.
+	const editDisplay: MutableRenderers = {
+		// Pi only applies the output padding itself when a renderer declares this; without
+		// it the drawn row loses the leading space every other row has.
 		renderShell: "default",
-		description: editTool.description,
-		...promptMetadata(createEditToolDefinition(cwd)),
-		parameters: editTool.parameters,
-		async execute(toolCallId, params, signal, onUpdate, ctx) {
-			const fp = params.path ?? (params as any).file_path ?? "";
-			const operations = getEditOperations(params);
-			const localizedDiffs = await localizeEditOnce(toolCallId, fp, operations);
-			EDIT_LOCALIZED.delete(toolCallId);
-			const result = await (editTool.execute as (...args: unknown[]) => ReturnType<typeof editTool.execute>)(toolCallId, params, signal, onUpdate, ctx);
-			if (operations.length === 0) return result;
-			const { diffs, summary, totalLines, totalHunks } = summarizeEditOperations(operations);
-			const baseDetails = (((result as any).details ?? {}) as Record<string, unknown>);
-			// null: the edits could not be located, and the row showed (and keeps showing) the diff without file line numbers.
-			const preview = localizedDiffs?.map((entry) => entry.saved) ?? null;
-			if (operations.length === 1) {
-				const localized = localizedDiffs?.[0];
-				const editLine = localized?.line ?? (typeof baseDetails.firstChangedLine === "number" ? baseDetails.firstChangedLine : 0);
-				const diff = localized?.diff ?? diffs[0];
-				(result as any).details = {
-					...baseDetails,
-					_type: "editInfo",
-					summary,
-					editLine,
-					hunks: countDiffHunks(diff),
-					added: diff?.added ?? 0,
-					removed: diff?.removed ?? 0,
-					preview,
-				};
-				return result;
-			}
-			(result as any).details = {
-				...baseDetails,
-				_type: "multiEditInfo",
-				summary,
-				editCount: operations.length,
-				diffLineCount: totalLines,
-				hunks: totalHunks,
-				totalAdded: diffs.reduce((sum, diff) => sum + diff.added, 0),
-				totalRemoved: diffs.reduce((sum, diff) => sum + diff.removed, 0),
-				preview,
-			};
-			return result;
-		},
 		renderCall(args, theme, ctx) {
 			const fp = args?.path ?? (args as any)?.file_path ?? "";
 			const operations = getEditOperations(args);
@@ -9581,7 +9564,74 @@ export default function (pi: ExtensionAPI) {
 			}
 			return makeText(ctx.lastComponent, withBranch(theme.fg("success", "Applied"), theme));
 		},
-	});
+	};
+
+	if (!registerRenderer) {
+		pi.registerTool({
+			name: "edit",
+			label: "edit",
+			// Pi's built-in edit draws its own shell (no padding); ours uses the standard one, like
+			// every other tool. Without this, older pi falls back to the built-in "self" shell
+			// while pi 1.4+ uses "default", so the row shifted by a column between versions.
+			renderShell: "default",
+			description: editTool.description,
+			...promptMetadata(createEditToolDefinition(cwd)),
+			parameters: editTool.parameters,
+			async execute(toolCallId, params, signal, onUpdate, ctx) {
+				const fp = params.path ?? (params as any).file_path ?? "";
+				const operations = getEditOperations(params);
+				const localizedDiffs = await localizeEditOnce(toolCallId, fp, operations);
+				EDIT_LOCALIZED.delete(toolCallId);
+				const result = await (editTool.execute as (...args: unknown[]) => ReturnType<typeof editTool.execute>)(toolCallId, params, signal, onUpdate, ctx);
+				if (operations.length === 0) return result;
+				const { diffs, summary, totalLines, totalHunks } = summarizeEditOperations(operations);
+				const baseDetails = (((result as any).details ?? {}) as Record<string, unknown>);
+				// null: the edits could not be located, and the row showed (and keeps showing) the diff without file line numbers.
+				const preview = localizedDiffs?.map((entry) => entry.saved) ?? null;
+				if (operations.length === 1) {
+					const localized = localizedDiffs?.[0];
+					const editLine = localized?.line ?? (typeof baseDetails.firstChangedLine === "number" ? baseDetails.firstChangedLine : 0);
+					const diff = localized?.diff ?? diffs[0];
+					(result as any).details = {
+						...baseDetails,
+						_type: "editInfo",
+						summary,
+						editLine,
+						hunks: countDiffHunks(diff),
+						added: diff?.added ?? 0,
+						removed: diff?.removed ?? 0,
+						preview,
+					};
+					return result;
+				}
+				(result as any).details = {
+					...baseDetails,
+					_type: "multiEditInfo",
+					summary,
+					editCount: operations.length,
+					diffLineCount: totalLines,
+					hunks: totalHunks,
+					totalAdded: diffs.reduce((sum, diff) => sum + diff.added, 0),
+					totalRemoved: diffs.reduce((sum, diff) => sum + diff.removed, 0),
+					preview,
+				};
+				return result;
+			},
+		...editDisplay,
+		});
+	}
+
+	// The read-only four are registered above; bash/write/edit are defined later, so
+	// their renderers get their own resolver. Resolvers chain in load order, and a
+	// name none of them claims falls through to the next one.
+	if (registerRenderer) {
+		const mutatingRenderers = new Map<string, MutableRenderers>([
+			["bash", bashDisplay],
+			["write", writeDisplay],
+			["edit", editDisplay],
+		]);
+		registerRenderer((name, next) => mutatingRenderers.get(name) ?? next());
+	}
 
 	const wrappedOpenAiTools = new Set<string>();
 	const registerOpenAiToolOverrides = (): void => {

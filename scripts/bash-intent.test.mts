@@ -20,11 +20,12 @@ process.chdir(cwd);
 writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ bashIntent: true }));
 
 const { tools, registration, rendererFor } = toolRegistry({ modern: true });
+const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
 const fakePi = {
 	...registration,
 	registerCommand() {},
 	registerShortcut() {},
-	on() {},
+	on: (event: string, handler: any) => handlers.set(event, [...(handlers.get(event) ?? []), handler]),
 	getThinkingLevel: () => "off",
 	getAllTools: () => [...tools.values()],
 };
@@ -44,16 +45,19 @@ test.after(() => {
 	rmSync(cwd, { recursive: true, force: true });
 });
 
-test("bash accepts optional user-facing intent without changing command execution", async () => {
-	const bash = tools.get("bash");
-	assert.ok(bash.parameters.properties.displaySummary, "bash exposes displaySummary");
-	assert.ok(!bash.parameters.required?.includes("displaySummary"), "displaySummary remains optional");
-	assert.match((bash.promptGuidelines ?? []).join("\n"), /displaySummary/);
+test("bash intent reaches the model through the system prompt, not a tool schema", async () => {
+	// Modern Pi draws bash without owning it, so neither the displaySummary schema nor
+	// promptGuidelines travel with a tool definition; the guidance moves to the prompt.
+	assert.equal(tools.get("bash"), undefined, "bash is drawn, not owned");
+	assert.ok(rendererFor("bash")?.renderCall, "bash still draws");
 
-	const params = { command: "printf intent-safe", displaySummary: "Check shell output" };
-	const result = await bash.execute("bash-intent", params, undefined, undefined);
-	assert.equal(result.content[0].text, "intent-safe");
-	assert.equal(params.displaySummary, "Check shell output", "execution does not mutate model arguments");
+	let prompt = "BASE PROMPT";
+	for (const handler of handlers.get("before_agent_start") ?? []) {
+		const result = await handler({ type: "before_agent_start", systemPrompt: prompt }, { ui, hasUI: false });
+		if (result?.systemPrompt) prompt = result.systemPrompt;
+	}
+	assert.match(prompt, /displaySummary/, "the guidance is appended to the system prompt");
+	assert.ok(prompt.startsWith("BASE PROMPT"), "the existing prompt is preserved");
 });
 
 

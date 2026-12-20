@@ -61,10 +61,13 @@ const registries = [false, true].map(modern => {
 		getThinkingLevel: () => "off",
 		getAllTools: () => [...tools.values()],
 	} as any);
-	const expected = modern ? ["bash", "write", "edit"] : Object.keys(paramsFor);
+	// Modern Pi draws every built-in without owning any of them, so nothing is registered.
+	const expected = modern ? [] : Object.keys(paramsFor);
 	assert.deepEqual([...tools.keys()], expected);
-	assert.deepEqual(factories, expected);
-	assert.equal(resolvers.length, modern ? 1 : 0);
+	// bash/write/edit are still constructed; only their registration is skipped.
+	assert.deepEqual(factories, modern ? ["bash", "write", "edit"] : expected);
+	// One resolver for the read-only four, one for bash/write/edit.
+	assert.equal(resolvers.length, modern ? 2 : 0);
 	for (const name of expected) {
 		test(`${mode}: ${name} override forwards ctx to Pi's built-in tool`, async () => {
 			received.clear();
@@ -95,7 +98,9 @@ for (const name of ["read", "grep", "find", "ls"]) {
 }
 
 test("bash override preserves the native output schema for Code Mode", () => {
-	for (const { tools } of registries) assert.deepEqual(tools.get("bash").outputSchema, {
+	const [legacy, modern] = registries;
+	assert.deepEqual(legacy.tools.get("bash").outputSchema, {
 		type: "object", properties: { output: { type: "string" } },
 	});
+	assert.equal(modern.tools.get("bash"), undefined, "modern Pi draws bash without owning it");
 });
